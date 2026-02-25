@@ -1,0 +1,8 @@
+# Custom runner image for JavaScript with common libraries (lodash)
+FROM node:20-alpine
+RUN apk add --no-cache dumb-init
+RUN npm install -g lodash
+WORKDIR /workspace
+# Container runs as non-root when possible
+USER node
+ENTRYPOINT ["dumb-init", "--"]

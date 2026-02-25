@@ -1,0 +1,7 @@
+# Custom runner image for Python with common libraries (numpy)
+FROM python:3.12-alpine
+RUN apk add --no-cache dumb-init
+RUN pip install --no-cache-dir numpy
+WORKDIR /workspace
+USER nobody
+ENTRYPOINT ["dumb-init", "--"]
