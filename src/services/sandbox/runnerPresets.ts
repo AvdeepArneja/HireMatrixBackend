@@ -33,6 +33,16 @@ export const RUNNER_PRESETS: RunnerPreset[] = [
     },
   },
   {
+    category: 'two_strings',
+    label: 'Two strings → string (e.g. multiply, concat)',
+    runnerConfig: { method: 'solution', argTypes: ['String', 'String'], returnType: 'String' },
+    boilerplate: {
+      java: 'class Solution {\n    public String solution(String s1, String s2) {\n        // your code\n        return "";\n    }\n}',
+      python: 'def solution(s1: str, s2: str) -> str:\n    # your code\n    return ""',
+      javascript: 'function solution(s1, s2) {\n    // your code\n    return "";\n}',
+    },
+  },
+  {
     category: 'linked_list',
     label: 'Linked List (e.g. Merge Two Lists)',
     runnerConfig: { method: 'mergeTwoLists', argTypes: ['ListNode', 'ListNode'], returnType: 'ListNode' },

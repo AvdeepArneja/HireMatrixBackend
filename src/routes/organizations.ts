@@ -7,6 +7,8 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireOrgTenant } from '../middleware/tenant.js';
 import pool from '../db/client.js';
 import { config } from '../config.js';
+import { RUNNER_PRESETS } from '../services/sandbox/runnerPresets.js';
+import { boilerplateFromConfig } from '../services/sandbox/boilerplateFromConfig.js';
 import { enqueueMagicLink } from '../queues/emailQueue.js';
 import { candidateImportQueue } from '../CsvAndMailService/queues/candidateImportQueue.js';
 
@@ -14,12 +16,51 @@ const router = Router();
 
 router.use(requireAuth, requireOrgTenant);
 
+/** Current organization (name, slug) for the authenticated tenant. */
+router.get('/me', async (_req, res) => {
+  const orgId = res.locals.orgId as string;
+  try {
+    const { rows } = await pool.query(
+      'SELECT name, slug FROM organizations WHERE id = $1',
+      [orgId]
+    );
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+    const r = rows[0] as { name: string; slug: string };
+    res.json({ name: r.name, slug: r.slug });
+  } catch {
+    res.status(500).json({ error: 'Failed to load organization' });
+  }
+});
+
 // Team management
 router.get('/team', (_req, res) => {
   res.json({ message: 'List org users (HR, Interviewers)' });
 });
 router.post('/team/invite', (_req, res) => {
   res.json({ message: 'Invite team member' });
+});
+
+/** Runner presets for question editor (signature + boilerplate per language). */
+router.get('/runner-presets', (_req, res) => {
+  res.json(RUNNER_PRESETS);
+});
+
+/** Generate boilerplate from custom runner config (method, argTypes, returnType). */
+router.post('/boilerplate-from-config', (req, res) => {
+  const { method, argTypes, returnType } = req.body ?? {};
+  if (!method || typeof method !== 'string' || !Array.isArray(argTypes) || typeof returnType !== 'string') {
+    res.status(400).json({ error: 'method (string), argTypes (array), returnType (string) required' });
+    return;
+  }
+  try {
+    const result = boilerplateFromConfig({ method, argTypes, returnType });
+    res.json(result);
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : 'Invalid config' });
+  }
 });
 
 /** Feature flags for this tenant (set by Super Admin). Test Builder shows only options that are true. */
@@ -74,7 +115,9 @@ router.get('/tests', async (req, res) => {
     try {
       const result = await pool.query(
         `SELECT id, name, description, duration_minutes, status, allow_copy_paste,
-                proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at
+                proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at,
+                COALESCE(passing_percentage, 75) AS passing_percentage,
+                scheduled_start_at, scheduled_end_at
          FROM tests WHERE org_id = $1 ORDER BY created_at DESC`,
         [orgId]
       );
@@ -87,11 +130,72 @@ router.get('/tests', async (req, res) => {
            FROM tests WHERE org_id = $1 ORDER BY created_at DESC`,
           [orgId]
         );
-        rows = (result.rows as Record<string, unknown>[]).map((r) => ({ ...r, per_question_timer_enabled: false, per_question_time_seconds: null }));
+        rows = (result.rows as Record<string, unknown>[]).map((r) => ({
+          ...r,
+          per_question_timer_enabled: false,
+          per_question_time_seconds: null,
+          passing_percentage: 75,
+          scheduled_start_at: null,
+          scheduled_end_at: null,
+        }));
       } else {
         throw colErr;
       }
     }
+
+    // Aggregate invited/done/pass/fail counts per test
+    const testIds = rows.map((r) => r.id as string);
+    if (testIds.length > 0) {
+      let countsResult: { rows: { test_id: string; invited_count: string; done_count: string; pass_count: string }[] };
+      try {
+        countsResult = await pool.query(
+          `SELECT t.id AS test_id,
+            (SELECT COUNT(*)::int FROM test_invites WHERE test_id = t.id) AS invited_count,
+            (SELECT COUNT(*)::int FROM test_invites WHERE test_id = t.id AND status = 'submitted') AS done_count,
+            (SELECT COUNT(*)::int FROM test_invites i
+             INNER JOIN (SELECT invite_id, SUM(total_score)::float AS ts, SUM(max_score)::float AS ms FROM submissions GROUP BY invite_id) s ON s.invite_id = i.id
+             WHERE i.test_id = t.id AND i.status = 'submitted' AND s.ms > 0 AND (s.ts * 100.0 / s.ms) >= COALESCE(t.passing_percentage, 75)) AS pass_count
+           FROM tests t WHERE t.org_id = $1 AND t.id = ANY($2::uuid[])`,
+          [orgId, testIds]
+        );
+      } catch {
+        countsResult = await pool.query(
+          `SELECT t.id AS test_id,
+            (SELECT COUNT(*)::int FROM test_invites WHERE test_id = t.id) AS invited_count,
+            (SELECT COUNT(*)::int FROM test_invites WHERE test_id = t.id AND status = 'submitted') AS done_count,
+            (SELECT COUNT(*)::int FROM test_invites i
+             INNER JOIN (SELECT invite_id, SUM(total_score)::float AS ts, SUM(max_score)::float AS ms FROM submissions GROUP BY invite_id) s ON s.invite_id = i.id
+             WHERE i.test_id = t.id AND i.status = 'submitted' AND s.ms > 0 AND (s.ts * 100.0 / s.ms) >= 75) AS pass_count
+           FROM tests t WHERE t.org_id = $1 AND t.id = ANY($2::uuid[])`,
+          [orgId, testIds]
+        );
+      }
+      const countsByTestId = new Map(
+        (countsResult.rows as { test_id: string; invited_count: string; done_count: string; pass_count: string }[]).map((r) => [
+          r.test_id,
+          {
+            invited_count: parseInt(r.invited_count, 10) || 0,
+            done_count: parseInt(r.done_count, 10) || 0,
+            pass_count: parseInt(r.pass_count, 10) || 0,
+          },
+        ])
+      );
+      for (const r of rows) {
+        const c = countsByTestId.get(r.id as string) ?? { invited_count: 0, done_count: 0, pass_count: 0 };
+        r.invited_count = c.invited_count;
+        r.done_count = c.done_count;
+        r.pass_count = c.pass_count;
+        r.fail_count = c.done_count - c.pass_count;
+      }
+    } else {
+      for (const r of rows) {
+        r.invited_count = 0;
+        r.done_count = 0;
+        r.pass_count = 0;
+        r.fail_count = 0;
+      }
+    }
+
     res.json(rows);
   } catch (e) {
     res.status(500).json({ error: 'Failed to list tests' });
@@ -100,7 +204,7 @@ router.get('/tests', async (req, res) => {
 
 router.post('/tests', async (req, res) => {
   const orgId = res.locals.orgId as string;
-  const { name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds } = req.body ?? {};
+  const { name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, passing_percentage, scheduled_start_at, scheduled_end_at } = req.body ?? {};
   if (!name || typeof name !== 'string' || name.trim() === '') {
     res.status(400).json({ error: 'name is required' });
     return;
@@ -110,35 +214,34 @@ router.post('/tests', async (req, res) => {
     res.status(400).json({ error: 'duration_minutes must be 1–480' });
     return;
   }
+  const passingPct = passing_percentage != null ? Math.max(0, Math.min(100, Number(passing_percentage) || 75)) : 75;
   const timerEnabled = Boolean(per_question_timer_enabled);
   const timerSec = per_question_time_seconds != null ? Math.max(1, Math.min(86400, Number(per_question_time_seconds) || 0)) : null;
+  const schedStart = scheduled_start_at != null && scheduled_start_at !== '' ? new Date(scheduled_start_at as string).toISOString() : null;
+  const schedEnd = scheduled_end_at != null && scheduled_end_at !== '' ? new Date(scheduled_end_at as string).toISOString() : null;
   try {
     const { rows } = await pool.query(
-      `INSERT INTO tests (org_id, name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at`,
-      [
-        orgId,
-        name.trim(),
-        description && typeof description === 'string' ? description.trim() || null : null,
-        duration,
-        Boolean(allow_copy_paste),
-        proctoring_tab_switch !== false,
-        Boolean(proctoring_webcam),
-        timerEnabled,
-        timerSec,
-      ]
+      `INSERT INTO tests (org_id, name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, passing_percentage, scheduled_start_at, scheduled_end_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::timestamptz, $12::timestamptz)
+       RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, passing_percentage, scheduled_start_at, scheduled_end_at, created_at, updated_at`,
+      [orgId, name.trim(), description && typeof description === 'string' ? description.trim() || null : null, duration, Boolean(allow_copy_paste), proctoring_tab_switch !== false, Boolean(proctoring_webcam), timerEnabled, timerSec, passingPct, schedStart, schedEnd]
     );
     res.status(201).json(rows[0]);
   } catch (e) {
     if ((e as { code?: string })?.code === '42703') {
       const { rows } = await pool.query(
-        `INSERT INTO tests (org_id, name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, created_at, updated_at`,
-        [orgId, name.trim(), description && typeof description === 'string' ? description.trim() || null : null, duration, Boolean(allow_copy_paste), proctoring_tab_switch !== false, Boolean(proctoring_webcam)]
+        `INSERT INTO tests (org_id, name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at`,
+        [orgId, name.trim(), description && typeof description === 'string' ? description.trim() || null : null, duration, Boolean(allow_copy_paste), proctoring_tab_switch !== false, Boolean(proctoring_webcam), timerEnabled, timerSec]
       );
-      res.status(201).json({ ...rows[0], per_question_timer_enabled: false, per_question_time_seconds: null });
+      const row = rows[0] as Record<string, unknown>;
+      if (!row.per_question_timer_enabled) row.per_question_timer_enabled = false;
+      if (row.per_question_time_seconds === undefined) row.per_question_time_seconds = null;
+      row.passing_percentage = passingPct;
+      row.scheduled_start_at = schedStart;
+      row.scheduled_end_at = schedEnd;
+      res.status(201).json(row);
       return;
     }
     res.status(500).json({ error: 'Failed to create test' });
@@ -153,7 +256,8 @@ router.get('/tests/:id', async (req, res) => {
     try {
       testResult = await pool.query(
         `SELECT id, name, description, duration_minutes, status, allow_copy_paste,
-                proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at
+                proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, COALESCE(passing_percentage, 75) AS passing_percentage, created_at, updated_at,
+                scheduled_start_at, scheduled_end_at
          FROM tests WHERE id = $1 AND org_id = $2`,
         [id, orgId]
       );
@@ -166,8 +270,12 @@ router.get('/tests/:id', async (req, res) => {
           [id, orgId]
         );
         for (const r of testResult.rows) {
-          (r as Record<string, unknown>).per_question_timer_enabled = false;
-          (r as Record<string, unknown>).per_question_time_seconds = null;
+          const row = r as Record<string, unknown>;
+          row.per_question_timer_enabled = false;
+          row.per_question_time_seconds = null;
+          row.passing_percentage = 75;
+          row.scheduled_start_at = null;
+          row.scheduled_end_at = null;
         }
       } else {
         throw colErr;
@@ -179,6 +287,9 @@ router.get('/tests/:id', async (req, res) => {
     }
     const test = testResult.rows[0] as Record<string, unknown>;
     if (test.per_question_time_seconds === undefined) (test.per_question_time_seconds = null);
+    if (test.passing_percentage === undefined) (test.passing_percentage = 75);
+    if (test.scheduled_start_at === undefined) (test.scheduled_start_at = null);
+    if (test.scheduled_end_at === undefined) (test.scheduled_end_at = null);
     const sectionsResult = await pool.query(
       `SELECT id, test_id, name, sort_order, duration_minutes, allow_return
        FROM test_sections WHERE test_id = $1 ORDER BY sort_order ASC`,
@@ -216,9 +327,12 @@ router.get('/tests/:id', async (req, res) => {
 router.put('/tests/:id', async (req, res) => {
   const orgId = res.locals.orgId as string;
   const { id } = req.params;
-  const { name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds } = req.body ?? {};
+  const { name, description, duration_minutes, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, passing_percentage, scheduled_start_at, scheduled_end_at } = req.body ?? {};
   const timerEnabled = per_question_timer_enabled !== undefined ? Boolean(per_question_timer_enabled) : undefined;
   const timerSec = per_question_time_seconds !== undefined ? (per_question_time_seconds == null ? null : Math.max(1, Math.min(86400, Number(per_question_time_seconds) || 0))) : undefined;
+  const passingPct = passing_percentage !== undefined ? Math.max(0, Math.min(100, Number(passing_percentage) ?? 75)) : undefined;
+  const schedStart = scheduled_start_at !== undefined ? (scheduled_start_at != null && scheduled_start_at !== '' ? new Date(scheduled_start_at as string).toISOString() : null) : undefined;
+  const schedEnd = scheduled_end_at !== undefined ? (scheduled_end_at != null && scheduled_end_at !== '' ? new Date(scheduled_end_at as string).toISOString() : null) : undefined;
   try {
     let result: { rows: Record<string, unknown>[] };
     try {
@@ -226,9 +340,12 @@ router.put('/tests/:id', async (req, res) => {
         `UPDATE tests SET name = COALESCE($2, name), description = COALESCE($3, description),
                 duration_minutes = COALESCE($4, duration_minutes), allow_copy_paste = COALESCE($5, allow_copy_paste),
                 proctoring_tab_switch = COALESCE($6, proctoring_tab_switch), proctoring_webcam = COALESCE($7, proctoring_webcam),
-                per_question_timer_enabled = COALESCE($8, per_question_timer_enabled), per_question_time_seconds = COALESCE($9, per_question_time_seconds), updated_at = now()
-         WHERE id = $1 AND org_id = $10
-         RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at`,
+                per_question_timer_enabled = COALESCE($8, per_question_timer_enabled), per_question_time_seconds = COALESCE($9, per_question_time_seconds),
+                passing_percentage = COALESCE($10, passing_percentage),
+                scheduled_start_at = $11::timestamptz, scheduled_end_at = $12::timestamptz,
+                updated_at = now()
+         WHERE id = $1 AND org_id = $13
+         RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, passing_percentage, scheduled_start_at, scheduled_end_at, created_at, updated_at`,
         [
           id,
           name != null ? String(name).trim() : null,
@@ -239,20 +356,46 @@ router.put('/tests/:id', async (req, res) => {
           proctoring_webcam != null ? Boolean(proctoring_webcam) : null,
           timerEnabled ?? null,
           timerSec ?? null,
+          passingPct ?? null,
+          schedStart !== undefined ? schedStart : null,
+          schedEnd !== undefined ? schedEnd : null,
           orgId,
         ]
       );
     } catch (upErr: unknown) {
       if ((upErr as { code?: string })?.code === '42703') {
-        result = await pool.query(
-          `UPDATE tests SET name = COALESCE($2, name), description = COALESCE($3, description),
-                  duration_minutes = COALESCE($4, duration_minutes), allow_copy_paste = COALESCE($5, allow_copy_paste),
-                  proctoring_tab_switch = COALESCE($6, proctoring_tab_switch), proctoring_webcam = COALESCE($7, proctoring_webcam), updated_at = now()
-           WHERE id = $1 AND org_id = $8
-           RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, created_at, updated_at`,
-          [id, name != null ? String(name).trim() : null, description != null ? (description === '' ? null : String(description)) : null, duration_minutes != null ? Number(duration_minutes) : null, allow_copy_paste != null ? Boolean(allow_copy_paste) : null, proctoring_tab_switch != null ? Boolean(proctoring_tab_switch) : null, proctoring_webcam != null ? Boolean(proctoring_webcam) : null, orgId]
-        );
-        for (const r of result.rows) (r as Record<string, unknown>).per_question_timer_enabled = false; (result.rows[0] as Record<string, unknown>).per_question_time_seconds = null;
+        try {
+          result = await pool.query(
+            `UPDATE tests SET name = COALESCE($2, name), description = COALESCE($3, description),
+                    duration_minutes = COALESCE($4, duration_minutes), allow_copy_paste = COALESCE($5, allow_copy_paste),
+                    proctoring_tab_switch = COALESCE($6, proctoring_tab_switch), proctoring_webcam = COALESCE($7, proctoring_webcam),
+                    per_question_timer_enabled = COALESCE($8, per_question_timer_enabled), per_question_time_seconds = COALESCE($9, per_question_time_seconds), updated_at = now()
+             WHERE id = $1 AND org_id = $10
+             RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, per_question_timer_enabled, per_question_time_seconds, created_at, updated_at`,
+            [id, name != null ? String(name).trim() : null, description != null ? (description === '' ? null : String(description)) : null, duration_minutes != null ? Number(duration_minutes) : null, allow_copy_paste != null ? Boolean(allow_copy_paste) : null, proctoring_tab_switch != null ? Boolean(proctoring_tab_switch) : null, proctoring_webcam != null ? Boolean(proctoring_webcam) : null, timerEnabled ?? null, timerSec ?? null, orgId]
+          );
+          for (const r of result.rows) {
+            const row = r as Record<string, unknown>;
+            row.per_question_timer_enabled = row.per_question_timer_enabled ?? false;
+            row.per_question_time_seconds = row.per_question_time_seconds ?? null;
+            row.passing_percentage = passingPct ?? 75;
+          }
+        } catch {
+          result = await pool.query(
+            `UPDATE tests SET name = COALESCE($2, name), description = COALESCE($3, description),
+                    duration_minutes = COALESCE($4, duration_minutes), allow_copy_paste = COALESCE($5, allow_copy_paste),
+                    proctoring_tab_switch = COALESCE($6, proctoring_tab_switch), proctoring_webcam = COALESCE($7, proctoring_webcam), updated_at = now()
+             WHERE id = $1 AND org_id = $8
+             RETURNING id, name, description, duration_minutes, status, allow_copy_paste, proctoring_tab_switch, proctoring_webcam, created_at, updated_at`,
+            [id, name != null ? String(name).trim() : null, description != null ? (description === '' ? null : String(description)) : null, duration_minutes != null ? Number(duration_minutes) : null, allow_copy_paste != null ? Boolean(allow_copy_paste) : null, proctoring_tab_switch != null ? Boolean(proctoring_tab_switch) : null, proctoring_webcam != null ? Boolean(proctoring_webcam) : null, orgId]
+          );
+          for (const r of result.rows) {
+            const row = r as Record<string, unknown>;
+            row.per_question_timer_enabled = false;
+            row.per_question_time_seconds = null;
+            row.passing_percentage = 75;
+          }
+        }
       } else {
         throw upErr;
       }
@@ -647,7 +790,7 @@ router.get('/questions', async (_req, res) => {
 /** Create org-owned (private) question */
 router.post('/questions', async (req, res) => {
   const orgId = res.locals.orgId as string;
-  const { title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, test_cases, question_type, mcq_options } = req.body ?? {};
+  const { title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, test_cases, question_type, mcq_options, runner_config } = req.body ?? {};
   if (!title || typeof title !== 'string' || title.trim() === '') {
     res.status(400).json({ error: 'title is required' });
     return;
@@ -669,11 +812,15 @@ router.post('/questions', async (req, res) => {
   const estMins = est_time_mins != null ? Math.max(1, Math.min(120, Number(est_time_mins))) : 30;
   const tagsJson = Array.isArray(tags) ? JSON.stringify(tags) : (typeof tags === 'string' ? tags : '[]');
   const mcqJson = mcq_options && typeof mcq_options === 'object' ? JSON.stringify(mcq_options) : null;
+  const runnerConfigJson =
+    runner_config && typeof runner_config === 'object' && runner_config.method && Array.isArray(runner_config.argTypes) && runner_config.returnType
+      ? JSON.stringify(runner_config)
+      : null;
   try {
     const { rows } = await pool.query(
-      `INSERT INTO questions (org_id, owner_type, title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options)
-       VALUES ($1, 'ORG', $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb)
-       RETURNING id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, created_at, updated_at`,
+      `INSERT INTO questions (org_id, owner_type, title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, runner_config)
+       VALUES ($1, 'ORG', $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11::jsonb)
+       RETURNING id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, runner_config, created_at, updated_at`,
       [
         orgId,
         title.trim(),
@@ -685,6 +832,7 @@ router.post('/questions', async (req, res) => {
         boilerplate_code && typeof boilerplate_code === 'object' ? JSON.stringify(boilerplate_code) : null,
         qType,
         mcqJson,
+        runnerConfigJson,
       ]
     );
     const questionId = rows[0].id;
@@ -715,7 +863,7 @@ router.get('/questions/:id', async (req, res) => {
   const { id } = req.params;
   try {
     const { rows } = await pool.query(
-      `SELECT id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, created_at, updated_at
+      `SELECT id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, runner_config, created_at, updated_at
        FROM questions WHERE id = $1 AND (owner_type = 'SYSTEM' OR org_id = $2)`,
       [id, orgId]
     );
@@ -740,7 +888,7 @@ router.get('/questions/:id', async (req, res) => {
 router.put('/questions/:id', async (req, res) => {
   const orgId = res.locals.orgId as string;
   const { id } = req.params;
-  const { title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, test_cases, question_type, mcq_options } = req.body ?? {};
+  const { title, description, difficulty, topic, est_time_mins, tags, boilerplate_code, test_cases, question_type, mcq_options, runner_config } = req.body ?? {};
   try {
     const qType = question_type === 'MCQ' ? 'MCQ' : null;
     if (qType === 'MCQ' && mcq_options != null) {
@@ -752,26 +900,40 @@ router.put('/questions/:id', async (req, res) => {
       }
     }
     const mcqJson = mcq_options != null && typeof mcq_options === 'object' ? JSON.stringify(mcq_options) : null;
+    const runnerConfigJson =
+      runner_config !== undefined
+        ? runner_config == null || (typeof runner_config === 'object' && runner_config.method && Array.isArray(runner_config.argTypes) && runner_config.returnType)
+          ? (runner_config == null ? null : JSON.stringify(runner_config))
+          : null
+        : undefined;
+    const updates: string[] = [
+      'title = COALESCE($2, title)', 'description = COALESCE($3, description)', 'difficulty = COALESCE($4, difficulty)',
+      'topic = COALESCE($5, topic)', 'est_time_mins = COALESCE($6, est_time_mins)', 'tags = COALESCE($7::jsonb, tags)',
+      'boilerplate_code = COALESCE($8, boilerplate_code)', 'question_type = COALESCE($9, question_type)',
+      'mcq_options = COALESCE($10::jsonb, mcq_options)', 'updated_at = now()',
+    ];
+    const values: unknown[] = [
+      id,
+      title != null ? String(title).trim() : null,
+      description != null ? (description === '' ? null : String(description)) : null,
+      difficulty != null ? String(difficulty).toLowerCase() : null,
+      topic != null ? (topic === '' ? null : String(topic)) : null,
+      est_time_mins != null ? Math.max(1, Math.min(120, Number(est_time_mins))) : null,
+      Array.isArray(tags) ? JSON.stringify(tags) : (typeof tags === 'string' ? tags : null),
+      boilerplate_code != null ? (typeof boilerplate_code === 'object' ? JSON.stringify(boilerplate_code) : null) : null,
+      qType,
+      mcqJson,
+    ];
+    if (runnerConfigJson !== undefined) {
+      updates.push('runner_config = COALESCE($' + (values.length + 1) + '::jsonb, runner_config)');
+      values.push(runnerConfigJson);
+    }
+    values.push(orgId);
     const { rows } = await pool.query(
-      `UPDATE questions SET title = COALESCE($2, title), description = COALESCE($3, description),
-              difficulty = COALESCE($4, difficulty), topic = COALESCE($5, topic), est_time_mins = COALESCE($6, est_time_mins),
-              tags = COALESCE($7::jsonb, tags), boilerplate_code = COALESCE($8, boilerplate_code),
-              question_type = COALESCE($9, question_type), mcq_options = COALESCE($10::jsonb, mcq_options), updated_at = now()
-       WHERE id = $1 AND org_id = $11 AND owner_type = 'ORG'
-       RETURNING id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, created_at, updated_at`,
-      [
-        id,
-        title != null ? String(title).trim() : null,
-        description != null ? (description === '' ? null : String(description)) : null,
-        difficulty != null ? String(difficulty).toLowerCase() : null,
-        topic != null ? (topic === '' ? null : String(topic)) : null,
-        est_time_mins != null ? Math.max(1, Math.min(120, Number(est_time_mins))) : null,
-        Array.isArray(tags) ? JSON.stringify(tags) : (typeof tags === 'string' ? tags : null),
-        boilerplate_code != null ? (typeof boilerplate_code === 'object' ? JSON.stringify(boilerplate_code) : null) : null,
-        qType,
-        mcqJson,
-        orgId,
-      ]
+      `UPDATE questions SET ${updates.join(', ')}
+       WHERE id = $1 AND org_id = $${values.length} AND owner_type = 'ORG'
+       RETURNING id, title, description, difficulty, owner_type, topic, est_time_mins, tags, boilerplate_code, question_type, mcq_options, runner_config, created_at, updated_at`,
+      values
     );
     if (rows.length === 0) {
       res.status(404).json({ error: 'Question not found or not editable' });

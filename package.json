@@ -12,6 +12,7 @@
     "db:seed-superadmin": "tsx src/db/seedSuperAdmin.ts",
     "db:migrate:flags": "tsx src/db/runMigrationFile.ts 08_org_feature_flags",
     "db:migrate:per-question-timer": "tsx src/db/runMigrationFile.ts 09_per_question_timer",
+    "db:migrate:reg-requests": "tsx src/db/runMigrationFile.ts 13_org_registration_requests",
     "worker:csv": "tsx src/CsvAndMailService/runWorkers.ts",
     "test:csv": "tsx src/CsvAndMailService/testWorker.ts",
     "test:csv-upload": "tsx src/CsvAndMailService/testCsvUpload.ts"

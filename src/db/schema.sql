@@ -209,4 +209,4 @@ CREATE INDEX idx_audit_logs_org_id ON audit_logs(org_id);
 CREATE INDEX idx_audit_logs_created_at ON audit_logs(created_at);
 
 -- Seed default org for development (optional)
-INSERT INTO organizations (id, name, slug) VALUES ('00000000-0000-0000-0000-000000000001', 'Default Org', 'default') ON CONFLICT (id) DO NOTHING;
+INSERT INTO organizations (id, name, slug) VALUES ('00000000-0000-0000-0000-000000000001', 'MountBlue', 'mountblue') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, slug = EXCLUDED.slug;

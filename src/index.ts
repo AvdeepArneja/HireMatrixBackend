@@ -10,6 +10,7 @@ import organizationRoutes from './routes/organizations.js';
 import assessmentRoutes from './routes/assessments.js';
 import inviteRoutes from './routes/invites.js';
 import draftRoutes from './routes/drafts.js';
+import registerOrgRoutes from './routes/registerOrg.js';
 
 const app = express();
 const httpServer = createServer(app);
@@ -43,6 +44,7 @@ app.get('/health', (_req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/super-admin', superAdminRoutes);
 app.use('/api/org', organizationRoutes);
+app.use('/api/register-org', registerOrgRoutes);
 app.use('/api/assessments', assessmentRoutes);
 app.use('/api/invites', inviteRoutes);
 app.use('/api/invites', draftRoutes);

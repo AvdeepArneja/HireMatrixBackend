@@ -19,6 +19,22 @@ function outputsMatch(actual: string, expected: string): boolean {
   return normalizeOutput(actual) === normalizeOutput(expected);
 }
 
+/** Apply org feature flags: candidate sees/enforces only what the org has enabled in Super Admin. */
+function effectiveProctoring(row: Record<string, unknown>): { allowCopyPaste: boolean; proctoringTabSwitch: boolean; proctoringWebcam: boolean } {
+  const testAllowCopyPaste = row.allow_copy_paste === true;
+  const testTabSwitch = row.proctoring_tab_switch !== false;
+  const testWebcam = row.proctoring_webcam === true;
+  const orgDisableCopyPaste = row.feature_disable_copy_paste === true;
+  const orgTabSwitch = row.feature_tab_switch === true;
+  const orgFullscreen = row.feature_fullscreen === true;
+  const orgWebcam = row.feature_webcam === true;
+  return {
+    allowCopyPaste: testAllowCopyPaste || !orgDisableCopyPaste,
+    proctoringTabSwitch: testTabSwitch && orgTabSwitch && orgFullscreen,
+    proctoringWebcam: testWebcam && orgWebcam,
+  };
+}
+
 /** Public: list runner presets by topic (array, string, linked_list) for question editor */
 router.get('/runner-presets', (_req, res) => {
   res.json(getPresetsForQuestionEditor());
@@ -32,27 +48,78 @@ router.get('/redeem/:token', async (req, res) => {
     return;
   }
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const inviteResult = await pool.query(
-    `SELECT i.id AS invite_id, i.candidate_email, i.candidate_name, i.status, i.expires_at,
-            t.id AS test_id, t.name AS test_name, t.duration_minutes,
-            t.allow_copy_paste, t.proctoring_tab_switch, t.proctoring_webcam
-     FROM test_invites i
-     JOIN tests t ON t.id = i.test_id
-     WHERE i.token_hash = $1`,
-    [tokenHash]
-  );
+  let inviteResult: { rows: Record<string, unknown>[] };
+  try {
+    inviteResult = await pool.query(
+      `SELECT i.id AS invite_id, i.candidate_email, i.candidate_name, i.status, i.expires_at,
+              t.id AS test_id, t.name AS test_name, t.duration_minutes,
+              t.allow_copy_paste, t.proctoring_tab_switch, t.proctoring_webcam,
+              t.scheduled_start_at, t.scheduled_end_at,
+              COALESCE(o.feature_fullscreen, true) AS feature_fullscreen,
+              COALESCE(o.feature_tab_switch, true) AS feature_tab_switch,
+              COALESCE(o.feature_webcam, false) AS feature_webcam,
+              COALESCE(o.feature_disable_copy_paste, true) AS feature_disable_copy_paste
+       FROM test_invites i
+       JOIN tests t ON t.id = i.test_id
+       JOIN organizations o ON o.id = t.org_id
+       WHERE i.token_hash = $1`,
+      [tokenHash]
+    );
+  } catch (colErr: unknown) {
+    if ((colErr as { code?: string })?.code === '42703') {
+      inviteResult = await pool.query(
+        `SELECT i.id AS invite_id, i.candidate_email, i.candidate_name, i.status, i.expires_at,
+                t.id AS test_id, t.name AS test_name, t.duration_minutes,
+                t.allow_copy_paste, t.proctoring_tab_switch, t.proctoring_webcam
+         FROM test_invites i
+         JOIN tests t ON t.id = i.test_id
+         WHERE i.token_hash = $1`,
+        [tokenHash]
+      );
+      for (const r of inviteResult.rows) {
+        const row = r as Record<string, unknown>;
+        row.scheduled_start_at = null;
+        row.scheduled_end_at = null;
+      }
+    } else {
+      throw colErr;
+    }
+  }
   if (inviteResult.rows.length === 0) {
     res.status(404).json({ error: 'Invalid or expired link' });
     return;
   }
-  const row = inviteResult.rows[0];
+  const row = inviteResult.rows[0] as Record<string, unknown>;
   if (row.status === 'submitted') {
     res.status(410).json({ error: 'This test has already been submitted. The link can no longer be used.' });
     return;
   }
-  if (new Date(row.expires_at) < new Date()) {
+  if (new Date(row.expires_at as string) < new Date()) {
     res.status(410).json({ error: 'Link has expired' });
     return;
+  }
+  const now = new Date();
+  const scheduledEnd = row.scheduled_end_at ? new Date(row.scheduled_end_at as string) : null;
+  const scheduledStart = row.scheduled_start_at ? new Date(row.scheduled_start_at as string) : null;
+  if (scheduledEnd && now > scheduledEnd) {
+    res.status(410).json({ error: 'This test has ended. The link is no longer accessible.' });
+    return;
+  }
+  const proctoring = effectiveProctoring(row);
+  if (scheduledStart && now < scheduledStart) {
+    return res.json({
+      inviteId: row.invite_id,
+      testId: row.test_id,
+      testName: row.test_name,
+      durationMinutes: row.duration_minutes,
+      candidateEmail: row.candidate_email,
+      candidateName: row.candidate_name,
+      allowCopyPaste: proctoring.allowCopyPaste,
+      proctoringTabSwitch: proctoring.proctoringTabSwitch,
+      proctoringWebcam: proctoring.proctoringWebcam,
+      access: 'scheduled',
+      startsAt: row.scheduled_start_at,
+    });
   }
   res.json({
     inviteId: row.invite_id,
@@ -61,9 +128,10 @@ router.get('/redeem/:token', async (req, res) => {
     durationMinutes: row.duration_minutes,
     candidateEmail: row.candidate_email,
     candidateName: row.candidate_name,
-    allowCopyPaste: row.allow_copy_paste === true,
-    proctoringTabSwitch: row.proctoring_tab_switch !== false,
-    proctoringWebcam: row.proctoring_webcam === true,
+    allowCopyPaste: proctoring.allowCopyPaste,
+    proctoringTabSwitch: proctoring.proctoringTabSwitch,
+    proctoringWebcam: proctoring.proctoringWebcam,
+    access: 'ok',
   });
 });
 
@@ -433,18 +501,26 @@ router.get('/questions/:token', async (req, res) => {
   let inviteResult: { rows: Record<string, unknown>[] };
   try {
     inviteResult = await pool.query(
-      `SELECT i.id AS invite_id, i.test_id, i.status, t.name AS test_name, t.duration_minutes, i.expires_at,
+      `SELECT i.id AS invite_id, i.test_id, i.status, i.started_at, i.expires_at,
+              t.name AS test_name, t.duration_minutes,
               t.allow_copy_paste, t.proctoring_tab_switch, t.proctoring_webcam,
-              t.per_question_timer_enabled, t.per_question_time_seconds
+              t.per_question_timer_enabled, t.per_question_time_seconds,
+              t.scheduled_start_at, t.scheduled_end_at,
+              COALESCE(o.feature_fullscreen, true) AS feature_fullscreen,
+              COALESCE(o.feature_tab_switch, true) AS feature_tab_switch,
+              COALESCE(o.feature_webcam, false) AS feature_webcam,
+              COALESCE(o.feature_disable_copy_paste, true) AS feature_disable_copy_paste
        FROM test_invites i
        JOIN tests t ON t.id = i.test_id
+       JOIN organizations o ON o.id = t.org_id
        WHERE i.token_hash = $1`,
       [tokenHash]
     );
   } catch (invErr: unknown) {
     if ((invErr as { code?: string })?.code === '42703') {
       inviteResult = await pool.query(
-        `SELECT i.id AS invite_id, i.test_id, i.status, t.name AS test_name, t.duration_minutes, i.expires_at,
+        `SELECT i.id AS invite_id, i.test_id, i.status, i.started_at, i.expires_at,
+                t.name AS test_name, t.duration_minutes,
                 t.allow_copy_paste, t.proctoring_tab_switch, t.proctoring_webcam
          FROM test_invites i
          JOIN tests t ON t.id = i.test_id
@@ -452,8 +528,11 @@ router.get('/questions/:token', async (req, res) => {
         [tokenHash]
       );
       for (const r of inviteResult.rows) {
-        (r as Record<string, unknown>).per_question_timer_enabled = false;
-        (r as Record<string, unknown>).per_question_time_seconds = null;
+        const row = r as Record<string, unknown>;
+        row.per_question_timer_enabled = false;
+        row.per_question_time_seconds = null;
+        row.scheduled_start_at = null;
+        row.scheduled_end_at = null;
       }
     } else {
       throw invErr;
@@ -463,15 +542,33 @@ router.get('/questions/:token', async (req, res) => {
     res.status(404).json({ error: 'Invalid or expired link' });
     return;
   }
-  const row = inviteResult.rows[0];
+  const row = inviteResult.rows[0] as Record<string, unknown>;
   if (row.status === 'submitted') {
     res.status(410).json({ error: 'This test has already been submitted. The link can no longer be used.' });
     return;
   }
-  if (new Date(row.expires_at) < new Date()) {
+  if (new Date(row.expires_at as string) < new Date()) {
     res.status(410).json({ error: 'Link has expired' });
     return;
   }
+  const now = new Date();
+  const scheduledEnd = row.scheduled_end_at ? new Date(row.scheduled_end_at as string) : null;
+  const scheduledStart = row.scheduled_start_at ? new Date(row.scheduled_start_at as string) : null;
+  if (scheduledEnd && now > scheduledEnd) {
+    res.status(410).json({ error: 'This test has ended. The link is no longer accessible.' });
+    return;
+  }
+  if (scheduledStart && now < scheduledStart) {
+    res.status(403).json({ error: 'This test has not started yet.', startsAt: row.scheduled_start_at });
+    return;
+  }
+  const inviteId = row.invite_id as string;
+  const updateStarted = await pool.query(
+    `UPDATE test_invites SET started_at = COALESCE(started_at, now()), updated_at = now() WHERE id = $1::uuid RETURNING started_at`,
+    [inviteId]
+  );
+  const startedAt = updateStarted.rows[0]?.started_at ?? row.started_at;
+
   const testId = row.test_id as string;
   const timerEnabled = row.per_question_timer_enabled === true;
   const defaultTimerSec = row.per_question_time_seconds != null ? Number(row.per_question_time_seconds) : null;
@@ -543,13 +640,15 @@ router.get('/questions/:token', async (req, res) => {
     };
   });
   const allQuestionsTimed = timerEnabled && questions.length > 0 && questions.every((q: { timeLimitSeconds: number | null }) => q.timeLimitSeconds != null && q.timeLimitSeconds > 0);
+  const proctoring = effectiveProctoring(row);
   res.json({
     testId,
     testName: row.test_name,
     durationMinutes: row.duration_minutes,
-    allowCopyPaste: row.allow_copy_paste === true,
-    proctoringTabSwitch: row.proctoring_tab_switch !== false,
-    proctoringWebcam: row.proctoring_webcam === true,
+    startedAt: startedAt ? new Date(startedAt as string).toISOString() : null,
+    allowCopyPaste: proctoring.allowCopyPaste,
+    proctoringTabSwitch: proctoring.proctoringTabSwitch,
+    proctoringWebcam: proctoring.proctoringWebcam,
     allQuestionsTimed: allQuestionsTimed === true,
     questions,
   });
